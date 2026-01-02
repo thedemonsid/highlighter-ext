@@ -9,13 +9,21 @@
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit"
   },
-  "keywords": ["chrome-extension", "highlighter", "devtools"],
+  "keywords": [
+    "chrome-extension",
+    "highlighter",
+    "devtools"
+  ],
   "author": "",
   "license": "ISC",
   "packageManager": "pnpm@10.26.1",
   "devDependencies": {
     "@types/chrome": "^0.1.32",
+    "@types/lodash-es": "^4.17.12",
     "esbuild": "^0.27.2",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "lodash-es": "^4.17.22"
   }
 }

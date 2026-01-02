@@ -1,15 +1,11 @@
 /**
  * Element Highlighter Content Script
  *
- * Performant implementation using:
- * - RequestAnimationFrame for smooth animations
- * - Event delegation to minimize listeners
- * - Throttled mousemove events
- * - Single overlay element reused
- * - CSS containment for performance
- * - Ctrl + hover for detailed info
- * - All elements get colored borders when active
+ * Optimized: Only tracks mouse movement when Ctrl is pressed
+ * All elements get colored borders when extension is active
  */
+
+import { debounce, type DebouncedFunc } from "lodash-es";
 
 interface ElementInfo {
   tagName: string;
@@ -17,12 +13,7 @@ interface ElementInfo {
   classNames: string[];
   dimensions: { width: number; height: number };
   position: { x: number; y: number };
-  font: {
-    family: string;
-    size: string;
-    weight: string;
-    color: string;
-  };
+  font: { family: string; size: string; weight: string; color: string };
   padding: string;
   margin: string;
   display: string;
@@ -53,20 +44,16 @@ const COLOR_PALETTE = [
   "#764ba2",
 ];
 
-// Generate a hash from string for consistent random colors
 function hashString(str: string): number {
   let hash = 0;
   for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
+    hash = (hash << 5) - hash + str.charCodeAt(i);
     hash = hash & hash;
   }
   return Math.abs(hash);
 }
 
-// Get a random color for an element based on its properties
 function getElementColor(element: Element): string {
-  // Create a unique identifier based on element properties
   const identifier = [
     element.tagName,
     element.id,
@@ -74,22 +61,18 @@ function getElementColor(element: Element): string {
     element.parentElement?.tagName || "",
     Array.from(element.parentElement?.children || []).indexOf(element),
   ].join("|");
-
-  const hash = hashString(identifier);
-  return COLOR_PALETTE[hash % COLOR_PALETTE.length];
+  return COLOR_PALETTE[hashString(identifier) % COLOR_PALETTE.length];
 }
 
 class ElementHighlighter {
   private enabled = false;
   private ctrlPressed = false;
-  private overlay: HTMLElement | null = null;
   private tooltip: HTMLElement | null = null;
+  private overlay: HTMLElement | null = null;
   private styleElement: HTMLStyleElement | null = null;
-  private currentElement: Element | null = null;
-  private rafId: number | null = null;
-  private lastMouseEvent: MouseEvent | null = null;
-  private throttleDelay = 16; // ~60fps
-  private lastUpdate = 0;
+  private mouseMoveHandler: ((e: MouseEvent) => void) | null = null;
+  private debouncedHandler: DebouncedFunc<(e: MouseEvent) => void> | null =
+    null;
 
   constructor() {
     this.init();
@@ -109,13 +92,182 @@ class ElementHighlighter {
     document.head.appendChild(this.styleElement);
   }
 
-  private generateBorderStyles(): string {
-    // Just add a base rule - colors will be applied via JS
-    return `
-      .element-highlighter-active *:not(#element-highlighter-overlay):not(#element-highlighter-tooltip):not(script):not(style):not(link):not(meta):not(head):not(html) {
-        outline-offset: -1px !important;
-      }
+  private createOverlay(): void {
+    this.overlay = document.createElement("div");
+    this.overlay.id = "element-highlighter-overlay";
+    this.overlay.style.cssText = `
+      position: fixed;
+      top: 0;
+      left: 0;
+      pointer-events: none;
+      z-index: 2147483646;
+      border: 2px solid #667eea;
+      background: rgba(102, 126, 234, 0.1);
+      opacity: 0;
+      transition: opacity 0.1s ease;
     `;
+    document.documentElement.appendChild(this.overlay);
+  }
+
+  private createTooltip(): void {
+    this.tooltip = document.createElement("div");
+    this.tooltip.id = "element-highlighter-tooltip";
+    this.tooltip.style.cssText = `
+      position: fixed;
+      top: 0;
+      left: 0;
+      z-index: 2147483647;
+      pointer-events: none;
+      background: #0a0a0a;
+      color: #e5e5e5;
+      padding: 6px 8px;
+      border: 1px solid #333;
+      font-family: 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
+      font-size: 10px;
+      line-height: 1.4;
+      max-width: 320px;
+      opacity: 0;
+      transition: opacity 0.1s ease;
+    `;
+    document.documentElement.appendChild(this.tooltip);
+  }
+
+  private bindEvents(): void {
+    // Only listen for keydown/keyup to know when to start/stop tracking mouse
+    document.addEventListener("keydown", this.handleKeyDown.bind(this));
+    document.addEventListener("keyup", this.handleKeyUp.bind(this));
+    window.addEventListener("blur", this.handleBlur.bind(this));
+
+    // Listen for state changes from background
+    chrome.runtime.onMessage.addListener((message) => {
+      if (message.type === "STATE_CHANGED") {
+        this.setEnabled(message.enabled);
+      }
+    });
+  }
+
+  private handleKeyDown(event: KeyboardEvent): void {
+    if (!this.enabled || this.ctrlPressed) return;
+    if (event.key === "Control") {
+      this.ctrlPressed = true;
+      this.startMouseTracking();
+    }
+  }
+
+  private handleKeyUp(event: KeyboardEvent): void {
+    if (event.key === "Control" && this.ctrlPressed) {
+      this.ctrlPressed = false;
+      this.stopMouseTracking();
+      this.hideTooltip();
+    }
+  }
+
+  private handleBlur(): void {
+    if (this.ctrlPressed) {
+      this.ctrlPressed = false;
+      this.stopMouseTracking();
+      this.hideTooltip();
+    }
+  }
+
+  private startMouseTracking(): void {
+    if (this.mouseMoveHandler) return;
+
+    // The actual handler that does the work
+    const processMouseMove = (event: MouseEvent) => {
+      const target = document.elementFromPoint(event.clientX, event.clientY);
+      if (!target || target === this.overlay || target === this.tooltip) return;
+
+      this.showOverlay(target);
+      this.showTooltip(target, event);
+    };
+
+    // Debounce to ~60fps (16ms) - prevents excessive calls
+    this.debouncedHandler = debounce(processMouseMove, 16, {
+      leading: true,
+      trailing: true,
+      maxWait: 32,
+    });
+
+    this.mouseMoveHandler = this.debouncedHandler;
+
+    document.addEventListener("mousemove", this.mouseMoveHandler, {
+      passive: true,
+    });
+  }
+
+  private stopMouseTracking(): void {
+    if (this.mouseMoveHandler) {
+      document.removeEventListener("mousemove", this.mouseMoveHandler);
+
+      // Cancel any pending debounced calls
+      if (this.debouncedHandler) {
+        this.debouncedHandler.cancel();
+        this.debouncedHandler = null;
+      }
+
+      this.mouseMoveHandler = null;
+    }
+    if (this.overlay) {
+      this.overlay.style.opacity = "0";
+    }
+  }
+
+  private showOverlay(element: Element): void {
+    if (!this.overlay) return;
+
+    const rect = element.getBoundingClientRect();
+    const color = getElementColor(element);
+
+    this.overlay.style.borderColor = color;
+    this.overlay.style.background = `${color}15`;
+    this.overlay.style.transform = `translate(${rect.left}px, ${rect.top}px)`;
+    this.overlay.style.width = `${rect.width}px`;
+    this.overlay.style.height = `${rect.height}px`;
+    this.overlay.style.opacity = "1";
+  }
+
+  private showTooltip(element: Element, event: MouseEvent): void {
+    if (!this.tooltip) return;
+
+    const info = this.getElementInfo(element);
+    this.tooltip.innerHTML = this.createTooltipContent(info);
+
+    // Position tooltip near mouse
+    const x = Math.min(event.clientX + 15, window.innerWidth - 330);
+    const y = Math.min(event.clientY + 15, window.innerHeight - 200);
+
+    this.tooltip.style.transform = `translate(${Math.max(10, x)}px, ${Math.max(
+      10,
+      y
+    )}px)`;
+    this.tooltip.style.opacity = "1";
+  }
+
+  private hideTooltip(): void {
+    if (this.tooltip) {
+      this.tooltip.style.opacity = "0";
+    }
+  }
+
+  private loadState(): void {
+    chrome.runtime.sendMessage({ type: "GET_STATE" }, (response) => {
+      if (response) {
+        this.setEnabled(response.enabled);
+      }
+    });
+  }
+
+  private setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+
+    if (enabled) {
+      this.applyRandomBorders();
+    } else {
+      this.removeRandomBorders();
+      this.stopMouseTracking();
+      this.hideTooltip();
+    }
   }
 
   private applyRandomBorders(): void {
@@ -139,262 +291,6 @@ class ElementHighlighter {
     });
   }
 
-  private createOverlay(): void {
-    this.overlay = document.createElement("div");
-    this.overlay.id = "element-highlighter-overlay";
-    this.overlay.style.cssText = `
-      position: fixed;
-      pointer-events: none;
-      z-index: 2147483646;
-      border: 1px solid #667eea;
-      background: rgba(102, 126, 234, 0.08);
-      opacity: 0;
-      transition: opacity 0.1s ease;
-      contain: layout style paint;
-      will-change: transform, opacity;
-    `;
-    document.documentElement.appendChild(this.overlay);
-  }
-
-  private createTooltip(): void {
-    this.tooltip = document.createElement("div");
-    this.tooltip.id = "element-highlighter-tooltip";
-    this.tooltip.style.cssText = `
-      position: fixed;
-      z-index: 2147483647;
-      pointer-events: none;
-      background: #0a0a0a;
-      color: #e5e5e5;
-      padding: 6px 8px;
-      border: 1px solid #222;
-      font-family: 'JetBrains Mono', 'SF Mono', 'Consolas', monospace;
-      font-size: 10px;
-      line-height: 1.4;
-      max-width: 320px;
-      opacity: 0;
-      transition: opacity 0.1s ease;
-      contain: layout style paint;
-      will-change: transform, opacity;
-    `;
-    document.documentElement.appendChild(this.tooltip);
-  }
-
-  private bindEvents(): void {
-    // Use passive listeners for better scroll performance
-    document.addEventListener("mousemove", this.handleMouseMove.bind(this), {
-      passive: true,
-    });
-    document.addEventListener("scroll", this.handleScroll.bind(this), {
-      passive: true,
-      capture: true,
-    });
-
-    // Track Ctrl key state
-    document.addEventListener("keydown", this.handleKeyDown.bind(this));
-    document.addEventListener("keyup", this.handleKeyUp.bind(this));
-    window.addEventListener("blur", this.handleWindowBlur.bind(this));
-
-    // Listen for state changes from background
-    chrome.runtime.onMessage.addListener((message) => {
-      if (message.type === "STATE_CHANGED") {
-        this.setEnabled(message.enabled);
-      }
-    });
-  }
-
-  private handleKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Control" && !this.ctrlPressed) {
-      this.ctrlPressed = true;
-      // Show tooltip if we have a current element
-      if (this.enabled && this.currentElement && this.lastMouseEvent) {
-        this.showTooltip(this.currentElement, this.lastMouseEvent);
-      }
-    }
-  }
-
-  private handleKeyUp(event: KeyboardEvent): void {
-    if (event.key === "Control") {
-      this.ctrlPressed = false;
-      this.hideTooltip();
-    }
-  }
-
-  private handleWindowBlur(): void {
-    this.ctrlPressed = false;
-    this.hideTooltip();
-  }
-
-  private loadState(): void {
-    chrome.runtime.sendMessage({ type: "GET_STATE" }, (response) => {
-      if (response) {
-        this.setEnabled(response.enabled);
-      }
-    });
-  }
-
-  private setEnabled(enabled: boolean): void {
-    this.enabled = enabled;
-
-    if (enabled) {
-      // Add styles and apply random borders
-      if (this.styleElement) {
-        this.styleElement.textContent = this.generateBorderStyles();
-      }
-      document.documentElement.classList.add("element-highlighter-active");
-      this.applyRandomBorders();
-    } else {
-      // Remove styles and borders
-      if (this.styleElement) {
-        this.styleElement.textContent = "";
-      }
-      document.documentElement.classList.remove("element-highlighter-active");
-      this.removeRandomBorders();
-      this.hideHighlight();
-    }
-  }
-
-  private handleMouseMove(event: MouseEvent): void {
-    if (!this.enabled) return;
-
-    // Update ctrl state from the mouse event (more reliable)
-    const wasCtrlPressed = this.ctrlPressed;
-    this.ctrlPressed = event.ctrlKey;
-
-    // If Ctrl was just released, hide tooltip
-    if (wasCtrlPressed && !this.ctrlPressed) {
-      this.hideTooltip();
-    }
-
-    // If Ctrl was just pressed and we have a current element, show tooltip
-    if (!wasCtrlPressed && this.ctrlPressed && this.currentElement) {
-      this.showTooltip(this.currentElement, event);
-    }
-
-    this.lastMouseEvent = event;
-
-    // Throttle updates
-    const now = performance.now();
-    if (now - this.lastUpdate < this.throttleDelay) {
-      if (!this.rafId) {
-        this.rafId = requestAnimationFrame(() => this.processMouseMove());
-      }
-      return;
-    }
-
-    this.lastUpdate = now;
-    this.processMouseEvent(event);
-  }
-
-  private processMouseMove(): void {
-    this.rafId = null;
-    if (this.lastMouseEvent && this.enabled) {
-      this.lastUpdate = performance.now();
-      this.processMouseEvent(this.lastMouseEvent);
-    }
-  }
-
-  private processMouseEvent(event: MouseEvent): void {
-    const target = document.elementFromPoint(event.clientX, event.clientY);
-
-    if (!target || target === this.overlay || target === this.tooltip) {
-      return;
-    }
-
-    // Update ctrlPressed from event
-    this.ctrlPressed = event.ctrlKey;
-
-    // Skip if it's the same element
-    if (target === this.currentElement) {
-      if (this.ctrlPressed) {
-        this.updateTooltipPosition(event);
-      }
-      return;
-    }
-
-    this.currentElement = target;
-    this.highlightElement(target, event);
-  }
-
-  private handleScroll(): void {
-    if (!this.enabled || !this.currentElement) return;
-
-    // Update overlay position on scroll
-    requestAnimationFrame(() => {
-      if (this.currentElement) {
-        this.updateOverlayPosition(this.currentElement);
-      }
-    });
-  }
-
-  private highlightElement(element: Element, event: MouseEvent): void {
-    if (!this.overlay) return;
-
-    // Get random color for this element
-    const color = getElementColor(element);
-
-    // Update overlay color and position
-    this.overlay.style.borderColor = color;
-    this.overlay.style.background = `${color}22`;
-    this.updateOverlayPosition(element);
-    this.overlay.style.opacity = "1";
-
-    // Only show tooltip if Ctrl is pressed (check from event)
-    if (event.ctrlKey) {
-      this.showTooltip(element, event);
-    } else {
-      this.hideTooltip();
-    }
-  }
-
-  private showTooltip(element: Element, event: MouseEvent): void {
-    if (!this.tooltip) return;
-
-    const info = this.getElementInfo(element);
-    this.tooltip.innerHTML = this.createTooltipContent(info);
-    this.updateTooltipPosition(event);
-    this.tooltip.style.opacity = "1";
-  }
-
-  private hideTooltip(): void {
-    if (this.tooltip) {
-      this.tooltip.style.opacity = "0";
-    }
-  }
-
-  private updateOverlayPosition(element: Element): void {
-    if (!this.overlay) return;
-
-    const rect = element.getBoundingClientRect();
-    this.overlay.style.transform = `translate(${rect.left}px, ${rect.top}px)`;
-    this.overlay.style.width = `${rect.width}px`;
-    this.overlay.style.height = `${rect.height}px`;
-  }
-
-  private updateTooltipPosition(event: MouseEvent): void {
-    if (!this.tooltip) return;
-
-    const tooltipRect = this.tooltip.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-
-    let x = event.clientX + 15;
-    let y = event.clientY + 15;
-
-    // Adjust if tooltip goes off screen
-    if (x + tooltipRect.width > viewportWidth - 10) {
-      x = event.clientX - tooltipRect.width - 15;
-    }
-    if (y + tooltipRect.height > viewportHeight - 10) {
-      y = event.clientY - tooltipRect.height - 15;
-    }
-
-    // Ensure tooltip stays in viewport
-    x = Math.max(10, x);
-    y = Math.max(10, y);
-
-    this.tooltip.style.transform = `translate(${x}px, ${y}px)`;
-  }
-
   private getElementInfo(element: Element): ElementInfo {
     const rect = element.getBoundingClientRect();
     const styles = window.getComputedStyle(element);
@@ -407,10 +303,7 @@ class ElementHighlighter {
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       },
-      position: {
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-      },
+      position: { x: Math.round(rect.left), y: Math.round(rect.top) },
       font: {
         family: styles.fontFamily.split(",")[0].trim().replace(/['"]/g, ""),
         size: styles.fontSize,
@@ -427,7 +320,7 @@ class ElementHighlighter {
   private createTooltipContent(info: ElementInfo): string {
     const rows: string[] = [];
 
-    // Header with tag and dimensions
+    // Header
     rows.push(`
       <div style="display: flex; align-items: center; gap: 6px; padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid #1a1a1a;">
         <span style="background: #667eea; color: #fff; padding: 1px 4px; font-size: 9px; font-weight: 600;">${info.tagName.toUpperCase()}</span>
@@ -439,75 +332,44 @@ class ElementHighlighter {
 
     // ID
     if (info.id) {
-      rows.push(this.createRow("id", `#${info.id}`, "#f472b6"));
+      rows.push(
+        `<div style="margin: 2px 0; font-size: 9px;"><span style="color: #555;">id</span> <span style="color: #f472b6;">#${info.id}</span></div>`
+      );
     }
 
     // Classes
     if (info.classNames.length > 0) {
       const classesHtml = info.classNames
+        .slice(0, 5)
         .map(
           (c) =>
             `<span style="background: #0f1f0f; border: 1px solid #1a3a1a; color: #4ade80; padding: 0 3px; margin: 1px; font-size: 9px;">.${c}</span>`
         )
         .join("");
-      rows.push(`
-        <div style="margin: 4px 0;">
-          <span style="color: #555; font-size: 9px; text-transform: uppercase;">class</span>
-          <div style="display: flex; flex-wrap: wrap; margin-top: 2px;">${classesHtml}</div>
-        </div>
-      `);
+      const more =
+        info.classNames.length > 5
+          ? `<span style="color: #555; font-size: 9px;">+${
+              info.classNames.length - 5
+            }</span>`
+          : "";
+      rows.push(
+        `<div style="margin: 4px 0;"><div style="display: flex; flex-wrap: wrap; gap: 2px;">${classesHtml}${more}</div></div>`
+      );
     }
 
-    // Properties grid
+    // Properties
     rows.push(`
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2px; margin-top: 4px; padding-top: 4px; border-top: 1px solid #1a1a1a;">
-        ${this.createMiniCard("font", info.font.family, "#60a5fa")}
-        ${this.createMiniCard("size", info.font.size, "#fbbf24")}
-        ${this.createMiniCard("weight", info.font.weight, "#a78bfa")}
-        ${this.createMiniCard("display", info.display, "#f472b6")}
-      </div>
-    `);
-
-    // Footer with position
-    rows.push(`
-      <div style="margin-top: 4px; padding-top: 4px; border-top: 1px solid #1a1a1a; color: #444; font-size: 9px;">
-        pos: ${info.position.x},${info.position.y} · z: ${
-      info.zIndex === "auto" ? "auto" : info.zIndex
-    }
+        <div style="background: #0d0d0d; padding: 2px 4px;"><div style="color: #444; font-size: 8px;">FONT</div><div style="color: #60a5fa; font-size: 9px; overflow: hidden; text-overflow: ellipsis;">${info.font.family}</div></div>
+        <div style="background: #0d0d0d; padding: 2px 4px;"><div style="color: #444; font-size: 8px;">SIZE</div><div style="color: #fbbf24; font-size: 9px;">${info.font.size}</div></div>
+        <div style="background: #0d0d0d; padding: 2px 4px;"><div style="color: #444; font-size: 8px;">DISPLAY</div><div style="color: #f472b6; font-size: 9px;">${info.display}</div></div>
+        <div style="background: #0d0d0d; padding: 2px 4px;"><div style="color: #444; font-size: 8px;">Z-INDEX</div><div style="color: #a78bfa; font-size: 9px;">${info.zIndex}</div></div>
       </div>
     `);
 
     return rows.join("");
   }
-
-  private createRow(label: string, value: string, color: string): string {
-    return `
-      <div style="margin: 2px 0; display: flex; gap: 4px;">
-        <span style="color: #555; font-size: 9px; text-transform: uppercase;">${label}</span>
-        <span style="color: ${color}; font-size: 9px;">${value}</span>
-      </div>
-    `;
-  }
-
-  private createMiniCard(label: string, value: string, color: string): string {
-    return `
-      <div style="background: #0d0d0d; border: 1px solid #1a1a1a; padding: 3px 4px;">
-        <div style="color: #444; font-size: 8px; text-transform: uppercase; letter-spacing: 0.3px;">${label}</div>
-        <div style="color: ${color}; font-size: 9px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${value}</div>
-      </div>
-    `;
-  }
-
-  private hideHighlight(): void {
-    if (this.overlay) {
-      this.overlay.style.opacity = "0";
-    }
-    if (this.tooltip) {
-      this.tooltip.style.opacity = "0";
-    }
-    this.currentElement = null;
-  }
 }
 
-// Initialize the highlighter
+// Initialize
 new ElementHighlighter();
