@@ -1,0 +1,21 @@
+{
+  "name": "highlighter-ext",
+  "version": "1.0.0",
+  "description": "Chrome extension to highlight HTML elements and show their info on hover",
+  "main": "index.js",
+  "scripts": {
+    "build": "node build.js",
+    "watch": "node build.js --watch",
+    "clean": "rm -rf dist",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": ["chrome-extension", "highlighter", "devtools"],
+  "author": "",
+  "license": "ISC",
+  "packageManager": "pnpm@10.26.1",
+  "devDependencies": {
+    "@types/chrome": "^0.1.32",
+    "esbuild": "^0.27.2",
+    "typescript": "^5.9.3"
+  }
+}

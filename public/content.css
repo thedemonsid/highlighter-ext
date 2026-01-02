@@ -1,0 +1,13 @@
+/* Content script styles - minimal CSS since most is inline for isolation */
+
+#element-highlighter-overlay,
+#element-highlighter-tooltip {
+  /* Prevent page styles from affecting our elements */
+  all: initial;
+  box-sizing: border-box;
+}
+
+#element-highlighter-tooltip * {
+  all: unset;
+  box-sizing: border-box;
+}
